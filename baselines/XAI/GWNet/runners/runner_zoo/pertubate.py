@@ -601,3 +601,405 @@ class LearnedPerturbationTime(Pertubation):
         X_pert = mask_soft * X + (1 - mask_soft) * perturb
 
         return X_pert, mask_soft
+
+
+class GNNExplainerTS(nn.Module):
+    """
+    GNN-Explainer adapted for Time Series Forecasting.
+    Based on: https://arxiv.org/abs/1903.03894
+    
+    This module learns masks for both spatial (nodes) and temporal (timesteps) dimensions
+    to explain which sensors and time steps are most important for predictions.
+    
+    Architecture from the paper:
+        X (input) + M (mask) -> Π_S(·) + Π_T(·) -> f(·) -> predictions
+        Optimize M to minimize L_explain
+    
+    Args:
+        num_nodes: Number of spatial nodes/sensors
+        num_timesteps: Number of temporal steps
+        adjacency_matrix: Graph adjacency matrix for spatial regularization
+        device: torch device
+        mask_activation: Activation for masks ('sigmoid' or 'relu')
+        coeffs: Dictionary of loss coefficients
+    """
+    
+    def __init__(
+        self,
+        num_nodes,
+        num_timesteps,
+        adjacency_matrix=None,
+        device='cuda',
+        mask_activation='sigmoid',
+        learning_rate=0.01,
+        coeffs=None
+    ):
+        super(GNNExplainerTS, self).__init__()
+        
+        self.num_nodes = num_nodes
+        self.num_timesteps = num_timesteps
+        self.device = device
+        self.mask_activation = mask_activation
+        
+        # Initialize learnable masks
+        # Spatial mask: [num_nodes] - one value per node
+        self.spatial_mask = nn.Parameter(torch.FloatTensor(num_nodes))
+        nn.init.normal_(self.spatial_mask, mean=1.0, std=0.1)
+        
+        # Temporal mask: [num_timesteps] - one value per timestep
+        self.temporal_mask = nn.Parameter(torch.FloatTensor(num_timesteps))
+        nn.init.normal_(self.temporal_mask, mean=1.0, std=0.1)
+        
+        # Adjacency matrix for spatial regularization
+        if adjacency_matrix is not None:
+            self.register_buffer('adj_matrix', adjacency_matrix)
+            # Compute Laplacian for smoothness regularization
+            degree = torch.sum(adjacency_matrix, dim=1)
+            D = torch.diag(degree)
+            self.register_buffer('laplacian', D - adjacency_matrix)
+        else:
+            self.adj_matrix = None
+            self.laplacian = None
+        
+        # Loss coefficients (default from GNN-Explainer paper)
+        if coeffs is None:
+            self.coeffs = {
+                'pred': 1.0,           # Prediction fidelity
+                'spatial_size': 0.005,  # Spatial mask sparsity
+                'temporal_size': 0.005, # Temporal mask sparsity
+                'spatial_ent': 0.1,     # Spatial mask entropy
+                'temporal_ent': 0.1,    # Temporal mask entropy
+                'lap': 0.1,             # Laplacian smoothness
+            }
+        else:
+            self.coeffs = coeffs
+        
+        # Optimizer
+        self.optimizer = torch.optim.Adam(
+            [self.spatial_mask, self.temporal_mask],
+            lr=learning_rate
+        )
+        
+    def get_masked_input(self, X):
+        """
+        Apply learned masks to input tensor.
+        
+        Args:
+            X: Input tensor [batch_size, channels, num_nodes, num_timesteps]
+            
+        Returns:
+            X_masked: Masked input tensor with same shape
+            spatial_mask_applied: Applied spatial mask [num_nodes]
+            temporal_mask_applied: Applied temporal mask [num_timesteps]
+        """
+        # Apply activation to masks
+        if self.mask_activation == 'sigmoid':
+            spatial_mask = torch.sigmoid(self.spatial_mask)
+            temporal_mask = torch.sigmoid(self.temporal_mask)
+        elif self.mask_activation == 'relu':
+            spatial_mask = F.relu(self.spatial_mask)
+            temporal_mask = F.relu(self.temporal_mask)
+        else:
+            spatial_mask = self.spatial_mask
+            temporal_mask = self.temporal_mask
+        
+        # Reshape masks for broadcasting
+        # Spatial: [1, 1, num_nodes, 1]
+        # Temporal: [1, 1, 1, num_timesteps]
+        spatial_mask_bc = spatial_mask.view(1, 1, -1, 1)
+        temporal_mask_bc = temporal_mask.view(1, 1, 1, -1)
+        
+        # Combined mask (element-wise product)
+        combined_mask = spatial_mask_bc * temporal_mask_bc
+        
+        # Apply mask to input
+        # For GNN-Explainer, we typically replace masked values with mean or noise
+        # Use stop_gradient approach: only optimize masks, not the mean replacement value
+        mean_value = torch.mean(X, dim=(2, 3), keepdim=True)
+        # Use detach only on the replacement part to prevent gradients flowing through mean
+        X_masked = combined_mask * X + (1 - combined_mask) * mean_value.detach()
+        
+        return X_masked, spatial_mask, temporal_mask
+    
+    def forward(self, X, model, target_output=None):
+        """
+        Forward pass with masked input through the blackbox model.
+        
+        Args:
+            X: Input tensor [batch_size, channels, num_nodes, num_timesteps]
+            model: Blackbox model to explain
+            target_output: Target prediction to match (if None, use original model output)
+            
+        Returns:
+            prediction: Model prediction with masked input
+            spatial_mask: Applied spatial mask
+            temporal_mask: Applied temporal mask
+        """
+        X_masked, spatial_mask, temporal_mask = self.get_masked_input(X)
+        
+        # X_masked should inherit requires_grad from X and masks
+        # No need to manually set it if X already has it
+        
+        # Forward through blackbox model (gradients enabled)
+        prediction = model(X_masked)
+        
+        # Handle dict output
+        if isinstance(prediction, dict):
+            prediction = prediction.get('prediction', prediction)
+        
+        return prediction, spatial_mask, temporal_mask
+    
+    def compute_loss(self, masked_pred, target_pred, spatial_mask, temporal_mask):
+        """
+        Compute explanation loss following GNN-Explainer methodology.
+        
+        Loss = pred_loss + size_loss + entropy_loss + laplacian_loss
+        
+        Args:
+            masked_pred: Prediction from masked input
+            target_pred: Target prediction to match (from original model)
+            spatial_mask: Current spatial mask
+            temporal_mask: Current temporal mask
+            
+        Returns:
+            loss: Total loss
+            loss_dict: Dictionary of individual loss components
+        """
+        # 1. Prediction fidelity loss - want masked model to match original
+        pred_loss = F.mse_loss(masked_pred, target_pred)
+        
+        # 2. Size regularization - encourage sparse masks
+        spatial_size_loss = self.coeffs['spatial_size'] * torch.sum(spatial_mask)
+        temporal_size_loss = self.coeffs['temporal_size'] * torch.sum(temporal_mask)
+        
+        # 3. Entropy regularization - encourage binary masks (0 or 1)
+        eps = 1e-7  # For numerical stability
+        spatial_ent = -spatial_mask * torch.log(spatial_mask + eps) - \
+                      (1 - spatial_mask) * torch.log(1 - spatial_mask + eps)
+        spatial_ent_loss = self.coeffs['spatial_ent'] * torch.mean(spatial_ent)
+        
+        temporal_ent = -temporal_mask * torch.log(temporal_mask + eps) - \
+                       (1 - temporal_mask) * torch.log(1 - temporal_mask + eps)
+        temporal_ent_loss = self.coeffs['temporal_ent'] * torch.mean(temporal_ent)
+        
+        # 4. Laplacian smoothness - encourage spatially smooth masks
+        if self.laplacian is not None:
+            lap_loss = self.coeffs['lap'] * torch.matmul(
+                torch.matmul(spatial_mask.unsqueeze(0), self.laplacian),
+                spatial_mask.unsqueeze(1)
+            ).squeeze()
+        else:
+            lap_loss = torch.tensor(0.0, device=self.device)
+        
+        # Total loss
+        total_loss = (pred_loss + 
+                     spatial_size_loss + temporal_size_loss +
+                     spatial_ent_loss + temporal_ent_loss +
+                     lap_loss)
+        
+        loss_dict = {
+            'total': total_loss.item(),
+            'pred': pred_loss.item(),
+            'spatial_size': spatial_size_loss.item(),
+            'temporal_size': temporal_size_loss.item(),
+            'spatial_ent': spatial_ent_loss.item(),
+            'temporal_ent': temporal_ent_loss.item(),
+            'lap': lap_loss.item() if isinstance(lap_loss, torch.Tensor) else lap_loss
+        }
+        
+        return total_loss, loss_dict
+    
+    def explain(
+        self,
+        X,
+        model,
+        num_epochs=100,
+        verbose=False,
+        target_output=None
+    ):
+        """
+        Main method to explain predictions by optimizing masks.
+        
+        Args:
+            X: Input tensor [batch_size, channels, num_nodes, num_timesteps]
+            model: Blackbox model to explain (can be nn.Module or callable function)
+            num_epochs: Number of optimization epochs
+            verbose: Print training progress
+            target_output: Target prediction (if None, use original model output)
+            
+        Returns:
+            spatial_mask: Learned spatial importance [num_nodes]
+            temporal_mask: Learned temporal importance [num_timesteps]
+            loss_history: List of loss dictionaries per epoch
+        """
+        # CRITICAL: Enable gradients explicitly since validation context has torch.no_grad()
+        with torch.enable_grad():
+            # Don't set model to eval mode here! We need gradients to flow through it
+            # The model parameters should already be frozen (requires_grad=False)
+            # but we need train mode for gradient computation
+            
+            # Ensure X has gradients enabled by cloning if necessary
+            if not X.requires_grad:
+                X = X.clone().requires_grad_(True)
+            else:
+                X = X.clone()
+            
+            # Get target prediction from original input if not provided
+            if target_output is None:
+                with torch.no_grad():
+                    target_output = model(X)
+                    if isinstance(target_output, dict):
+                        target_output = target_output.get('prediction', target_output)
+            
+            # Ensure target_output is detached (no gradients needed for target)
+            if isinstance(target_output, torch.Tensor):
+                target_output = target_output.detach()
+            else:
+                target_output = target_output
+            
+            loss_history = []
+            
+            for epoch in range(num_epochs):
+                self.optimizer.zero_grad()
+                
+                # Forward pass with masked input
+                masked_pred, spatial_mask, temporal_mask = self.forward(X, model, target_output)
+                
+                # Compute loss
+                loss, loss_dict = self.compute_loss(
+                    masked_pred, target_output,
+                    spatial_mask, temporal_mask
+                )
+                
+                # Backward pass
+                loss.backward()
+                self.optimizer.step()
+                
+                loss_history.append(loss_dict)
+                
+                if verbose and epoch % 10 == 0:
+                    print(f"Epoch {epoch}/{num_epochs}: "
+                          f"Loss={loss_dict['total']:.4f}, "
+                          f"Pred={loss_dict['pred']:.4f}, "
+                          f"Spatial_size={loss_dict['spatial_size']:.4f}, "
+                          f"Temporal_size={loss_dict['temporal_size']:.4f}")
+            
+            # Return final masks (still within enable_grad context)
+            if self.mask_activation == 'sigmoid':
+                final_spatial_mask = torch.sigmoid(self.spatial_mask)
+                final_temporal_mask = torch.sigmoid(self.temporal_mask)
+            elif self.mask_activation == 'relu':
+                final_spatial_mask = F.relu(self.spatial_mask)
+                final_temporal_mask = F.relu(self.temporal_mask)
+            else:
+                final_spatial_mask = self.spatial_mask
+                final_temporal_mask = self.temporal_mask
+            
+            return final_spatial_mask, final_temporal_mask, loss_history
+    
+    def get_top_k_features(self, k_spatial=10, k_temporal=10, select_important=True):
+        """
+        Get top-k most important or least important spatial and temporal features.
+        
+        Args:
+            k_spatial: Number of top spatial features to return
+            k_temporal: Number of top temporal features to return
+            select_important: If True, select most important (largest scores) - for fidelity-
+                            If False, select least important (smallest scores) - for fidelity+
+            
+        Returns:
+            top_spatial_indices: Indices of top-k spatial features
+            top_temporal_indices: Indices of top-k temporal features
+            spatial_scores: Importance scores for spatial features
+            temporal_scores: Importance scores for temporal features
+        """
+        with torch.no_grad():
+            if self.mask_activation == 'sigmoid':
+                spatial_scores = torch.sigmoid(self.spatial_mask)
+                temporal_scores = torch.sigmoid(self.temporal_mask)
+            elif self.mask_activation == 'relu':
+                spatial_scores = F.relu(self.spatial_mask)
+                temporal_scores = F.relu(self.temporal_mask)
+            else:
+                spatial_scores = self.spatial_mask
+                temporal_scores = self.temporal_mask
+            
+            # Get top-k indices (largest=True for important, largest=False for unimportant)
+            top_spatial_values, top_spatial_indices = torch.topk(
+                spatial_scores, min(k_spatial, self.num_nodes), largest=select_important
+            )
+            top_temporal_values, top_temporal_indices = torch.topk(
+                temporal_scores, min(k_temporal, self.num_timesteps), largest=select_important
+            )
+        
+        return (top_spatial_indices.cpu().numpy(),
+                top_temporal_indices.cpu().numpy(),
+                spatial_scores.cpu().numpy(),
+                temporal_scores.cpu().numpy())
+
+
+def calculate_GNNExplainer(
+    X,
+    model,
+    adjacency_matrix=None,
+    num_epochs=100,
+    device='cuda',
+    verbose=False,
+    learning_rate=0.01,
+    coeffs=None,
+    select_important=True,
+    k_spatial=10,
+    k_temporal=10
+):
+    """
+    Helper function to run GNN-Explainer on time series data.
+    
+    Args:
+        X: Input tensor [batch_size, channels, num_nodes, num_timesteps]
+        model: Blackbox model to explain (can be nn.Module or callable function)
+        adjacency_matrix: Graph adjacency matrix [num_nodes, num_nodes]
+        num_epochs: Number of optimization epochs
+        device: torch device
+        verbose: Print training progress
+        learning_rate: Learning rate for mask optimization
+        coeffs: Loss coefficient dictionary
+        select_important: If True, select most important features (fidelity-)
+                         If False, select least important features (fidelity+)
+        k_spatial: Number of top spatial features to return
+        k_temporal: Number of top temporal features to return
+        
+    Returns:
+        spatial_mask: Learned spatial importance [num_nodes]
+        temporal_mask: Learned temporal importance [num_timesteps]
+        loss_history: Training loss history
+        explainer: The GNNExplainerTS instance
+        top_spatial_indices: Indices of selected spatial features
+        top_temporal_indices: Indices of selected temporal features
+    """
+    batch_size, channels, num_nodes, num_timesteps = X.shape
+    
+    # Initialize explainer
+    explainer = GNNExplainerTS(
+        num_nodes=num_nodes,
+        num_timesteps=num_timesteps,
+        adjacency_matrix=adjacency_matrix,
+        device=device,
+        mask_activation='sigmoid',
+        learning_rate=learning_rate,
+        coeffs=coeffs
+    ).to(device)
+    
+    # Run explanation
+    spatial_mask, temporal_mask, loss_history = explainer.explain(
+        X, model, num_epochs=num_epochs, verbose=verbose
+    )
+    
+    # Get top-k features based on select_important flag
+    top_spatial_indices, top_temporal_indices, spatial_scores, temporal_scores = \
+        explainer.get_top_k_features(
+            k_spatial=k_spatial, 
+            k_temporal=k_temporal, 
+            select_important=select_important
+        )
+    
+    return spatial_mask, temporal_mask, loss_history, explainer, top_spatial_indices, top_temporal_indices

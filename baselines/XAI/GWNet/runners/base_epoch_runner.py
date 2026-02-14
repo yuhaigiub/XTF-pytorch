@@ -463,7 +463,7 @@ class BaseEpochRunner(metaclass=ABCMeta):
 
         self.on_training_end(cfg=cfg, train_epoch=epoch_index + 1)
 
-    @torch.no_grad()
+    # @torch.no_grad()  # Commented out for XAI explainability - GNN-Explainer needs gradients
     @master_only
     def validate(self, cfg: Dict = None, train_epoch: Optional[int] = None):
         """Validate model.

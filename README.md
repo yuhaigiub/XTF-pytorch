@@ -29,5 +29,5 @@ python experiments/evaluate.py -cfg baselines/MSTE/METR-LA.py -ckpt pretrain/MET
 Train
 
 ```bash
-python experiments/train.py -c baselines/GWNET/METR-LA.py -g 0
+python experiments/train.py -c baselines/XAI/GWNet/METR-LA.py -g 0
 ```

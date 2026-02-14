@@ -75,6 +75,11 @@ CFG.DESCRIPTION = 'An Example Config'
 # CFG.GPU_NUM = torch.cuda.device_count()
 CFG.GPU_NUM = 1
 
+# GNN-Explainer Configuration for Fidelity Calculation
+# SELECT_IMPORTANT=True: Fidelity- (select most important nodes/timesteps)
+# SELECT_IMPORTANT=False: Fidelity+ (select least important nodes/timesteps)
+CFG.SELECT_IMPORTANT = True  # Change to False for Fidelity+
+
 # Runner
 CFG.RUNNER = SimpleTimeSeriesForecastingRunner
  
@@ -159,7 +164,7 @@ CFG.TRAIN.LR_SCHEDULER.PARAM = {
 }
 # Train data loader settings
 CFG.TRAIN.DATA = EasyDict()
-CFG.TRAIN.DATA.BATCH_SIZE = 16
+CFG.TRAIN.DATA.BATCH_SIZE = 64
 CFG.TRAIN.DATA.SHUFFLE = True
 # Gradient clipping settings
 CFG.TRAIN.CLIP_GRAD_PARAM = {
@@ -170,13 +175,13 @@ CFG.TRAIN.CLIP_GRAD_PARAM = {
 CFG.VAL = EasyDict()
 CFG.VAL.INTERVAL = 1
 CFG.VAL.DATA = EasyDict()
-CFG.VAL.DATA.BATCH_SIZE = 16
+CFG.VAL.DATA.BATCH_SIZE = 64
 
 ############################## Test Configuration ##############################
 CFG.TEST = EasyDict()
 CFG.TEST.INTERVAL = 1
 CFG.TEST.DATA = EasyDict()
-CFG.TEST.DATA.BATCH_SIZE = 16
+CFG.TEST.DATA.BATCH_SIZE = 64
 
 ############################## Evaluation Configuration ##############################
 

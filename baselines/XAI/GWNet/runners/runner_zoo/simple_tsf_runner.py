@@ -3,7 +3,12 @@ from typing import Dict
 import torch
 
 from ..base_tsf_runner import BaseTimeSeriesForecastingRunner
-from .pertubate import FadeMovingAverage_TopK,FadeMovingAverage_GRU, LearnedPerturbationTime, FadeMovingAverage_TopK_DynaMask, calculate_Lime, calculate_DeepLift, calculate_GradientShap, calculate_Shap, calculate_DeepLiftShap, perturbate_node, degreeCentrality, closenessCentrality, betweennessCentrality, pageRank, perturbate_node_random, eigenvalueCentrality
+from .pertubate import (FadeMovingAverage_TopK, FadeMovingAverage_GRU, LearnedPerturbationTime, 
+                        FadeMovingAverage_TopK_DynaMask, calculate_Lime, calculate_DeepLift, 
+                        calculate_GradientShap, calculate_Shap, calculate_DeepLiftShap, 
+                        perturbate_node, degreeCentrality, closenessCentrality, 
+                        betweennessCentrality, pageRank, perturbate_node_random, 
+                        eigenvalueCentrality, GNNExplainerTS, calculate_GNNExplainer)
 from basicts.utils import get_regular_settings, load_adj
 from easytorch.device import to_device
 adj, adj_mx = load_adj("datasets/" + "METR-LA" +
@@ -32,6 +37,11 @@ class SimpleTimeSeriesForecastingRunner(BaseTimeSeriesForecastingRunner):
         self.forward_features_blackbox = cfg['BLACKBOX'].get('FORWARD_FEATURES', None)
         self.target_features_blackbox = cfg['BLACKBOX'].get('TARGET_FEATURES', None)
         self.target_time_series_blackbox = cfg['BLACKBOX'].get('TARGET_TIME_SERIES', None)
+        
+        # GNN-Explainer configuration for fidelity calculation
+        # select_important=True: fidelity- (select most important nodes)
+        # select_important=False: fidelity+ (select least important nodes)
+        self.select_important = cfg.get('SELECT_IMPORTANT', True)
     def preprocessing(self, input_data: Dict) -> Dict:
         """Preprocess data.
 
@@ -179,52 +189,164 @@ class SimpleTimeSeriesForecastingRunner(BaseTimeSeriesForecastingRunner):
         # Select input features
         history_data = self.select_input_features(history_data)
         future_data_4_dec = self.select_input_features(future_data)
-        device = torch.device('cuda')
-        pertubate = FadeMovingAverage_TopK(device)
-        saliency = self.model(history_data=history_data, future_data=future_data_4_dec,
-                                batch_seen=iter_num, epoch=epoch, train=train)
-        # print ("1111111111111111111",saliency.shape)
-        top_k_spatial = 190
-        top_k_temporal = 4
-        print(iter_num)
-        X_node = perturbate_node(saliency, adj_mx, top_k_spatial, False)
-        # print("2222222222222222222",X_node.shape)
-        # X_node = perturbate_node_random(saliency, top_k_spatial)
-        # X_node = calculate_Lime(self.model, history_data, future_data_4_dec,iter_num ,epoch, top_k_spatial, False)
+        device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        
+        # ========== TRAINING vs VALIDATION/TEST FLOW ==========
+        # During TRAINING: Use self.model normally (with gradients for backprop)
+        # During VAL/TEST: Use GNN-Explainer to explain blackbox predictions
+        
+        if train:
+            # ===== TRAINING MODE: Normal forward pass =====
+            # Train self.model with gradients enabled
+            
+            # Forward through self.model (the trainable model)
+            model_return = self.model(
+                history_data=history_data,
+                future_data=future_data_4_dec,
+                batch_seen=iter_num,
+                epoch=epoch,
+                train=train
+            )
+            
+            # Also get blackbox prediction for comparison (no grad needed)
+            with torch.no_grad():
+                if not hasattr(self, '_blackbox_loaded'):
+                    checkpoint = torch.load('baselines/XAI/GWNet/blackbox.pt', map_location=device)
+                    self.blackbox.load_state_dict(checkpoint['model_state_dict'])
+                    # Use train mode always to enable gradient flow
+                    # Parameters are frozen so they won't update
+                    # torch.no_grad() is used when we don't need gradients
+                    self.blackbox.train()
+                    for param in self.blackbox.parameters():
+                        param.requires_grad = False
+                    self._blackbox_loaded = True
+                
+                blackbox_return = self.blackbox(
+                    history_data=history_data,
+                    future_data=future_data_4_dec,
+                    batch_seen=iter_num,
+                    epoch=epoch,
+                    train=False
+                )
+        
+        else:
+            # ===== VALIDATION/TEST MODE: Use GNN-Explainer =====
+            # Configuration for explanation
+            top_k_spatial = 30
+            top_k_temporal = 4
+            # print(f"Iter: {iter_num}, Epoch: {epoch}, Select Important: {self.select_important}")
+            
+            # Load blackbox model checkpoint (only load once)
+            if not hasattr(self, '_blackbox_loaded'):
+                checkpoint = torch.load('baselines/XAI/GWNet/blackbox.pt', map_location=device)
+                self.blackbox.load_state_dict(checkpoint['model_state_dict'])
+                # Set to train mode to enable gradient flow (but parameters are frozen)
+                self.blackbox.train()
+                # Freeze blackbox parameters - they won't be updated
+                for param in self.blackbox.parameters():
+                    param.requires_grad = False
+                self._blackbox_loaded = True
+            
+            # Convert history_data to [B, C, N, T] format for GNN-Explainer
+            X_for_explainer = history_data.permute(0, 3, 2, 1)  # [B, L, N, C] -> [B, C, N, L]
+            
+            # Create a wrapper function for the blackbox model
+            def blackbox_wrapper(x_input):
+                """Wrapper to adapt input format for blackbox model"""
+                # Permute input format for blackbox model
+                # x_input should already have requires_grad=True from explainer
+                x_reshaped = x_input.permute(0, 3, 2, 1)
+                
+                # Call blackbox model (parameters are frozen but gradients flow w.r.t. input)
+                output = self.blackbox(
+                    history_data=x_reshaped,
+                    future_data=future_data_4_dec,
+                    batch_seen=iter_num,
+                    epoch=epoch,
+                    train=False
+                )
+                if isinstance(output, dict):
+                    pred = output.get('prediction', output)
+                else:
+                    pred = output
+                
+                # Ensure output has gradients enabled
+                if isinstance(pred, torch.Tensor) and not pred.requires_grad:
+                    # If output somehow lost gradients, re-enable them
+                    pred = pred.requires_grad_(True)
+                
+                return pred
+            
+            # Run GNN-Explainer to learn spatial and temporal importance masks
+            spatial_mask, temporal_mask, loss_history, explainer, top_spatial_indices, top_temporal_indices = calculate_GNNExplainer(
+                X=X_for_explainer,
+                model=blackbox_wrapper,
+                adjacency_matrix=adj_mx,
+                num_epochs=50,
+                device=device,
+                verbose=False,
+                learning_rate=0.01,
+                coeffs={
+                    'pred': 1.0,
+                    'spatial_size': 0.005,
+                    'temporal_size': 0.005,
+                    'spatial_ent': 0.1,
+                    'temporal_ent': 0.1,
+                    'lap': 0.1,
+                },
+                select_important=self.select_important,
+                k_spatial=top_k_spatial,
+                k_temporal=top_k_temporal
+            )
+            
+            # print(f"Selected {len(top_spatial_indices)} spatial nodes, {len(top_temporal_indices)} temporal steps")
+            
+            # Create masked data based on GNN-Explainer results
+            timestep = torch.zeros_like(X_for_explainer)  # [B, C, N, L]
+            timestep[:, :, top_spatial_indices, :][:, :, :, top_temporal_indices] = \
+                X_for_explainer[:, :, top_spatial_indices, :][:, :, :, top_temporal_indices]
+            
+            # For non-training phases, use only temporal features
+            if not train:
+                future_data_4_dec[..., 0] = torch.empty_like(future_data_4_dec[..., 0])
 
-        # Useing perturbate to calculate the timestep
-        timestep, _ = pertubate.apply(history_data.transpose(1,3), X_node.transpose(1,3), top_k_temporal, False)
-        # print("3333333333333333333",timestep.shape)
-        # timestep= calculate_Shap(self.model, history_data, adj_mx, top_k_temporal, True)
-
-        # For non-training phases, use only temporal features for prediction
-        if not train:
-            future_data_4_dec[..., 0] = torch.empty_like(future_data_4_dec[..., 0])  # Reset value for temporal features
-
-        # Forward pass for blackbox
-        checkpoint = torch.load(r'baselines\XAI\GWNet\blackbox.pt')
-
-        self.blackbox.load_state_dict(checkpoint['model_state_dict'])
-        model_return = self.blackbox(history_data=timestep.transpose(3,1), future_data=future_data_4_dec,
-                                batch_seen=iter_num, epoch=epoch, train=train)
-
-        blackbox_return = self.blackbox(history_data=history_data, future_data=future_data_4_dec,
-                                            batch_seen=iter_num, epoch=epoch, train=False)
+            # Forward pass with masked input
+            with torch.no_grad():
+                model_return = self.blackbox(
+                    history_data=timestep.transpose(3,1),
+                    future_data=future_data_4_dec,
+                    batch_seen=iter_num,
+                    epoch=epoch,
+                    train=False
+                )
+                
+                blackbox_return = self.blackbox(
+                    history_data=history_data,
+                    future_data=future_data_4_dec,
+                    batch_seen=iter_num,
+                    epoch=epoch,
+                    train=False
+                )
 
         # Parse model return
-        if isinstance(model_return, torch.Tensor):
-            model_return = {'prediction': model_return}
-        if 'inputs' not in model_return:
-            model_return['inputs'] = self.select_target_features(history_data)
-        if 'target' not in model_return:
-            model_return['target'] = self.select_target_features(future_data)
-
+        # First handle blackbox_return to ensure it's a dict before using it as target
         if isinstance(blackbox_return, torch.Tensor):
             blackbox_return = {'prediction': blackbox_return}
         if 'inputs' not in blackbox_return:
             blackbox_return['inputs'] = self.select_target_features(history_data)
         if 'target' not in blackbox_return:
             blackbox_return['target'] = self.select_target_features(future_data)
+        
+        # Then handle model_return and set target to blackbox prediction for Fidelity
+        if isinstance(model_return, torch.Tensor):
+            model_return = {'prediction': model_return}
+        if 'inputs' not in model_return:
+            model_return['inputs'] = self.select_target_features(history_data)
+        # IMPORTANT: For Fidelity metrics, target should be blackbox prediction!
+        # This measures how close the masked prediction is to the original prediction
+        if 'target' not in model_return:
+            # Use blackbox prediction as target for Fidelity metric
+            model_return['target'] = blackbox_return['prediction']
 
         # Ensure the output shape is correct
         assert list(model_return['prediction'].shape)[:3] == [batch_size, length, num_nodes], \
