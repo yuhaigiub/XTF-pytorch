@@ -9,6 +9,8 @@ After installing python and pytorch, run the following command to install all de
 pip install -r requirements.txt
 ```
 
+Dataset can be downloaded from: https://github.com/GestaltCogTeam/BasicTS
+
 ## MSTE
 
 Train
